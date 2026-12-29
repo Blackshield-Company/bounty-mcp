@@ -68,12 +68,27 @@ describe("parseAmountUsd", () => {
     ["USD 1 500"],
     ["USDC 1 500"],
     ["US$1 500"],
+    ["$1  500"],
+    ["$1 \t500"],
+    ["$1\n500"],
+    ["1  500 USD"],
+    ["1  500 dollars"],
+    ["1  500 USDC"],
+    ["1  500$"],
+    ["USD 1  500"],
+    ["USDC 1 \t500"],
+    ["US$1  500"],
   ])("%s -> null", (text) => {
     expect(parseAmountUsd(text)).toBeNull();
   });
 
   it("does not treat a following word starting with k as a multiplier", () => {
     expect(parseAmountUsd("$5 kids")).toBe(5);
+  });
+
+  it("still accepts an amount followed by non-numeric text after multiple spaces", () => {
+    expect(parseAmountUsd("$1  for the fix")).toBe(1);
+    expect(parseAmountUsd("1 USD  for the fix")).toBe(1);
   });
 
   it("takes the largest of several amounts", () => {
