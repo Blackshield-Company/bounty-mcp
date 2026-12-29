@@ -86,6 +86,15 @@ describe("parseAmountUsd", () => {
     expect(parseAmountUsd("$5 kids")).toBe(5);
   });
 
+  it("rejects malformed k suffixes instead of falling back to the leading number", () => {
+    for (const text of ["$2k5", "USD 2k5", "$2K5", "$2kk", "USD 2kk", "$2k.5", "$2k,5", "2k5 USD"]) {
+      expect(parseAmountUsd(text)).toBeNull();
+    }
+    expect(parseAmountFromFields({ title: "Reward $2k5", labels: [], body: null })).toBeNull();
+    expect(parseAmountUsd("$2k")).toBe(2000);
+    expect(parseAmountUsd("USD 2.5k")).toBe(2500);
+  });
+
   it("still accepts an amount followed by non-numeric text after multiple spaces", () => {
     expect(parseAmountUsd("$1  for the fix")).toBe(1);
     expect(parseAmountUsd("1 USD  for the fix")).toBe(1);

@@ -14,8 +14,8 @@
 
 const NUM = String.raw`((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)`;
 const K = String.raw`(?:\s?([kK])(?![a-zA-Z]))?`;
-// The number must not continue (e.g. "$1 500", "$1.5.3"), so a partial match is rejected.
-const END = String.raw`(?!\d|[.,]\d|\s+\d)`;
+// The number must not continue (e.g. "$1 500", "$1.5.3", "$2k5"), so a partial match is rejected.
+const END = String.raw`(?!\d|[.,]\d|\s+\d|[kK])`;
 // The number must not be the tail of a longer token ("v2", "1.100") or of a
 // space-separated number ("1 500").
 const START = String.raw`(?<![\w.,])(?<!\d\s+)`;
