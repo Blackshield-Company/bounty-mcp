@@ -354,6 +354,21 @@ describe("runSelftest", () => {
     ]);
   });
 
+  it("propagates write failures without misreporting a passing source as failed", async () => {
+    const lines: string[] = [];
+    await expect(
+      runSelftest({
+        fetch: fixtureFetch().fetch,
+        githubToken: "",
+        write: (l) => {
+          if (l.startsWith("github: OK")) throw new Error("sink broke");
+          lines.push(l);
+        },
+      }),
+    ).rejects.toThrow("sink broke");
+    expect(lines).toEqual([]);
+  });
+
   it("writes newline-terminated report lines to stdout by default", async () => {
     const spy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     try {

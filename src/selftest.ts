@@ -22,13 +22,15 @@ export async function runSelftest(opts: SelftestOptions = {}): Promise<number> {
   ];
   let passed = 0;
   for (const [name, run] of checks) {
+    let line: string;
     try {
       const results = await run();
       passed++;
-      write(`${name}: OK ${describe(results)}`);
+      line = `${name}: OK ${describe(results)}`;
     } catch (err) {
-      write(`${name}: FAILED: ${err instanceof Error ? err.message : String(err)}`);
+      line = `${name}: FAILED: ${err instanceof Error ? err.message : String(err)}`;
     }
+    write(line);
   }
   write(`selftest: ${passed}/${checks.length} sources OK`);
   return passed > 0 ? 0 : 1;
