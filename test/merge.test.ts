@@ -32,6 +32,14 @@ describe("normalizeUrl", () => {
     expect(normalizeUrl("https://github.com/o/r/issues/1///")).toBe("github.com/o/r/issues/1");
     expect(normalizeUrl("https://github.com/")).toBe("github.com");
   });
+
+  it("normalizes schemeless www and protocol-relative URLs like full URLs", () => {
+    const want = "github.com/o/r/issues/1";
+    expect(normalizeUrl("www.github.com/o/r/issues/1")).toBe(want);
+    expect(normalizeUrl("WWW.GitHub.com/O/R/issues/1/?x=1#y")).toBe(want);
+    expect(normalizeUrl("//github.com/o/r/issues/1/")).toBe(want);
+    expect(normalizeUrl("//www.github.com/o/r/issues/1")).toBe(want);
+  });
 });
 
 describe("dedupeBounties", () => {
@@ -64,6 +72,15 @@ describe("dedupeBounties", () => {
 
   it("sets sources on single items", () => {
     expect(dedupeBounties([b({ source: "opire" })])[0]?.sources).toEqual(["opire"]);
+  });
+
+  it("merges schemeless www URLs with full URLs for the same issue", () => {
+    const gh = b({ url: "https://github.com/o/r/issues/1", amount_usd: null });
+    const op = b({ url: "www.github.com/o/r/issues/1", amount_usd: 42, source: "opire" });
+    const out = dedupeBounties([gh, op]);
+    expect(out).toHaveLength(1);
+    expect(out[0]?.amount_usd).toBe(42);
+    expect(out[0]?.sources?.sort()).toEqual(["github", "opire"]);
   });
 
   it("does not merge distinct items whose URLs are empty or blank", () => {

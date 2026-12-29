@@ -13,7 +13,13 @@ export function normalizeUrl(url: string): string {
     const path = u.pathname.toLowerCase().replace(/\/+$/, "");
     return `${host}${path}`;
   } catch {
-    return url.trim().toLowerCase().replace(/[?#].*$/, "").replace(/\/+$/, "");
+    return url
+      .trim()
+      .toLowerCase()
+      .replace(/[?#].*$/, "")
+      .replace(/^\/+/, "")
+      .replace(/^www\./, "")
+      .replace(/\/+$/, "");
   }
 }
 
