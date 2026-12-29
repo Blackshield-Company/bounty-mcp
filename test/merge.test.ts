@@ -204,3 +204,111 @@ describe("dedupe amount preference", () => {
     expect(out[0]?.labels).toEqual(expect.arrayContaining(["bounty", "opire"]));
   });
 });
+
+describe("merge boundary and fallback edges", () => {
+  it("normalizes ports, case and fallback fragments/queries", () => {
+    expect(normalizeUrl("https://www.GitHub.com:443/O/R/issues/1/")).toBe("github.com/o/r/issues/1");
+    expect(normalizeUrl("http://127.0.0.1:8080/Owner/Repo/?a=1#b")).toBe("127.0.0.1/owner/repo");
+    expect(normalizeUrl("  Not A URL#frag?x=1  ")).toBe("not a url");
+    expect(normalizeUrl("/?a")).toBe("");
+  });
+
+  it("keeps separate items whose non-URL paths normalize to an empty key", () => {
+    const out = dedupeBounties([
+      b({ url: "/?a", title: "one", labels: ["a"] }),
+      b({ url: "/?b", title: "two", source: "opire", labels: ["b"] }),
+    ]);
+    expect(out.map((i) => i.title)).toEqual(["one", "two"]);
+    expect(out.map((i) => i.labels)).toEqual([["a"], ["b"]]);
+    expect(out.map((i) => i.sources)).toEqual([["github"], ["opire"]]);
+  });
+
+  it("keeps Opire as base when Opire comes first, even over a larger GitHub amount", () => {
+    const op = b({
+      url: "https://github.com/o/r/issues/2",
+      amount_usd: 80,
+      source: "opire",
+      title: "from opire",
+      labels: ["opire"],
+      languages: ["Rust"],
+    });
+    const gh = b({
+      url: "https://github.com/o/r/issues/2",
+      amount_usd: 500,
+      title: "from github",
+      labels: ["bounty"],
+    });
+    const out = dedupeBounties([op, gh]);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({
+      title: "from opire",
+      amount_usd: 80,
+      source: "opire",
+      url: op.url,
+      labels: ["opire", "bounty"],
+      languages: ["Rust"],
+      sources: ["opire", "github"],
+    });
+    expect("sources" in op).toBe(false);
+    expect(op.labels).toEqual(["opire"]);
+  });
+
+  it("unions languages when only the first item has them and keeps its known amount", () => {
+    const gh = b({ url: "https://github.com/o/r/issues/3", amount_usd: 50, languages: ["Go"], labels: ["bounty"] });
+    const op = b({ url: "https://github.com/o/r/issues/3", source: "opire", amount_usd: null, labels: ["opire"] });
+    const [m] = dedupeBounties([gh, op]);
+    expect(m?.amount_usd).toBe(50);
+    expect(m?.languages).toEqual(["Go"]);
+    expect(m?.labels).toEqual(["bounty", "opire"]);
+    expect(m?.sources).toEqual(["github", "opire"]);
+  });
+
+  it("omits empty languages and strips currency_raw from a combined base that had both", () => {
+    const u = "https://github.com/o/r/issues/8";
+    const first = b({ url: u, amount_usd: 40, currency_raw: "4000 EUR_CENT" });
+    const second = b({ url: u, source: "opire", labels: ["opire"] });
+    const [m] = dedupeBounties([first, second]);
+    expect(m?.amount_usd).toBe(40);
+    expect(m?.currency_raw).toBeUndefined();
+    expect(m && "currency_raw" in m).toBe(false);
+    expect(m && "languages" in m).toBe(false);
+    expect(m?.sources).toEqual(["github", "opire"]);
+    expect(first.currency_raw).toBe("4000 EUR_CENT");
+  });
+
+  it("sorts zero amounts above unknown amounts and orders equal zeros by recency", () => {
+    const zeroNew = b({ title: "zero-new", amount_usd: 0, created_at: "2026-05-01T00:00:00Z" });
+    const nullNewest = b({ title: "null-new", amount_usd: null, created_at: "2026-06-01T00:00:00Z" });
+    const one = b({ title: "one", amount_usd: 1, created_at: "2026-01-01T00:00:00Z" });
+    const zeroOld = b({ title: "zero-old", amount_usd: 0, created_at: "2026-01-01T00:00:00Z" });
+    expect(sortBounties([zeroNew, nullNewest, one, zeroOld]).map((i) => i.title)).toEqual([
+      "one",
+      "zero-new",
+      "zero-old",
+      "null-new",
+    ]);
+  });
+
+  it("keeps zero amounts only when the minimum is non-positive and includes exact boundaries", () => {
+    const zero = b({ title: "zero", amount_usd: 0 });
+    const one = b({ title: "one", amount_usd: 1 });
+    const unknown = b({ title: "unknown", amount_usd: null });
+    const list = [zero, one, unknown];
+    expect(applyMinAmount(list, 0).map((i) => i.title)).toEqual(["zero", "one", "unknown"]);
+    expect(applyMinAmount(list, -1).map((i) => i.title)).toEqual(["zero", "one", "unknown"]);
+    expect(applyMinAmount(list, 0.5).map((i) => i.title)).toEqual(["one"]);
+    expect(applyMinAmount(list, 1).map((i) => i.title)).toEqual(["one"]);
+  });
+
+  it("dedupes across lists before applying min_amount_usd and limit, and handles empty input", () => {
+    const u1 = "https://github.com/o/r/issues/1";
+    const u2 = "https://github.com/o/r/issues/2";
+    const lists = [
+      [b({ url: u1, amount_usd: 10 })],
+      [b({ url: `${u1}/`, amount_usd: 100, source: "opire" }), b({ url: u2, amount_usd: 40 })],
+    ];
+    expect(mergeBounties(lists, { min_amount_usd: 40, limit: 2 }).map((i) => i.amount_usd)).toEqual([100, 40]);
+    expect(mergeBounties(lists, { min_amount_usd: 40, limit: 1 }).map((i) => i.amount_usd)).toEqual([100]);
+    expect(mergeBounties([], { limit: 5 })).toEqual([]);
+  });
+});
