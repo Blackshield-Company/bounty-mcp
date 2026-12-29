@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BOUNTY_LABEL_QUALIFIER,
   buildGithubQuery,
@@ -495,5 +495,145 @@ describe("GitHub upstream cooldown", () => {
     await expect(other.client.search({})).rejects.toThrow("401");
     await other.client.search({});
     expect(other.m.calls).toHaveLength(2);
+  });
+});
+
+describe("GitHub additional boundaries and fallbacks", () => {
+  const h = (init: Record<string, string> = {}) => new Headers(init);
+
+  it("uses the global fetch implementation when no fetch option is given", async () => {
+    const fakeFetch = vi.fn(async (_url: string, _init?: RequestInit) =>
+      jsonResponse({
+        items: [
+          { title: "cheap $20", html_url: "https://github.com/o/r/issues/1", labels: ["bounty"] },
+          { title: "dear $80", html_url: "https://github.com/o/r/issues/2", labels: ["bounty"] },
+        ],
+      }),
+    );
+    vi.stubGlobal("fetch", fakeFetch);
+    try {
+      const client = new GithubClient({ now: () => NOW });
+      const results = await client.search({ limit: 3, min_amount_usd: 50 });
+      expect(fakeFetch).toHaveBeenCalledTimes(1);
+      const [url, init] = fakeFetch.mock.calls[0] as unknown as [string, RequestInit];
+      expect(new URL(url).origin + new URL(url).pathname).toBe("https://api.github.com/search/issues");
+      expect(new URL(url).searchParams.get("per_page")).toBe("6");
+      expect((init as RequestInit | undefined)?.method).toBe("GET");
+      expect(headerOf(init, "authorization")).toBeNull();
+      expect(results.map((r) => r.amount_usd)).toEqual([80]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("round-trips special characters in keywords and handles negative minimum over-fetch", () => {
+    const p = { language: "C++", keywords: 'foo & bar + "baz" 100%', limit: 7 };
+    const u = new URL(buildGithubUrl(p));
+    expect(u.searchParams.get("q")).toBe(buildGithubQuery(p));
+    expect(u.searchParams.get("q")).toContain("language:C++ foo & bar");
+    expect(u.searchParams.get("per_page")).toBe("7");
+    expect(perPageFor({ limit: 10, min_amount_usd: -5 })).toBe(10);
+    expect(perPageFor({ limit: 0.4, min_amount_usd: 10 })).toBe(2);
+  });
+
+  it("falls back to an empty repo when neither URL is a GitHub repository URL", () => {
+    const m = mapGithubItem({
+      title: "Fix thing",
+      html_url: "https://gitlab.com/o/r/-/issues/3",
+      repository_url: 42,
+      body: "Reward: $125",
+      created_at: null,
+    });
+    expect(m).toEqual({
+      title: "Fix thing",
+      repo: "",
+      url: "https://gitlab.com/o/r/-/issues/3",
+      labels: [],
+      created_at: "",
+      amount_usd: 125,
+      source: "github",
+    });
+    expect(mapGithubItem({ title: "t", html_url: "not a url", repository_url: "also not a url" })?.repo).toBe("");
+  });
+
+  it("filters by min_amount_usd and slices by limit while keeping API order", async () => {
+    const item = (n: number, title: string) => ({
+      title,
+      html_url: `https://github.com/o/r/issues/${n}`,
+      labels: ["bounty"],
+      created_at: "2026-03-01T00:00:00Z",
+    });
+    const m = mockFetch(() =>
+      jsonResponse({ items: [item(1, "$60"), item(2, "$400"), item(3, "$10"), item(4, "$200")] }),
+    );
+    const results = await new GithubClient({ fetch: m.fetch }).search({ limit: 2, min_amount_usd: 50 });
+    expect(results.map((r) => r.title)).toEqual(["$60", "$400"]);
+    expect(results.map((r) => r.amount_usd)).toEqual([60, 400]);
+    expect(new URL(m.calls[0]!.url).searchParams.get("per_page")).toBe("4");
+  });
+
+  it("skips items with wrong-typed title or html_url fields", async () => {
+    const m = mockFetch(() =>
+      jsonResponse({
+        items: [
+          { title: "no url" },
+          { title: 7, html_url: "https://github.com/o/r/issues/2" },
+          { title: "ok", html_url: "https://github.com/o/r/issues/3", labels: [null, { name: "bug" }] },
+        ],
+      }),
+    );
+    const results = await new GithubClient({ fetch: m.fetch }).search({});
+    expect(results).toHaveLength(1);
+    expect(results[0]?.title).toBe("ok");
+    expect(results[0]?.labels).toEqual(["bug"]);
+  });
+
+  it("formats error details from non-object JSON, error arrays and long non-JSON bodies", () => {
+    expect(githubErrorMessage(500, h(), "[]", false, NOW)).toBe("GitHub API error 500");
+    expect(githubErrorMessage(500, h(), '"plain"', false, NOW)).toBe("GitHub API error 500");
+    expect(githubErrorMessage(500, h(), "42", false, NOW)).toBe("GitHub API error 500");
+    expect(githubErrorMessage(502, h(), "  Bad Gateway \n", false, NOW)).toBe("GitHub API error 502: Bad Gateway");
+    expect(githubErrorMessage(503, h(), "x".repeat(250), false, NOW)).toBe(
+      `GitHub API error 503: ${"x".repeat(200)}`,
+    );
+    expect(
+      githubErrorMessage(
+        422,
+        h(),
+        JSON.stringify({
+          message: "Validation Failed",
+          errors: [{ message: "first" }, null, { message: 42 }, "raw", { message: "second" }],
+        }),
+        false,
+        NOW,
+      ),
+    ).toBe("GitHub rejected the search query (422): Validation Failed: first: second; check the language and keywords");
+    expect(githubErrorMessage(422, h(), '{"message":"Validation Failed","errors":"oops"}', false, NOW)).toBe(
+      "GitHub rejected the search query (422): Validation Failed; check the language and keywords",
+    );
+    expect(githubErrorMessage(500, h(), '{"message":null,"errors":[{"message":"only error"}]}', false, NOW)).toBe(
+      "GitHub API error 500: only error",
+    );
+  });
+
+  it("parses fractional Retry-After seconds and whitespace-padded reset headers", () => {
+    expect(rateLimitResetAt(h({ "retry-after": "0.5" }), NOW)).toBe(NOW + 500);
+    expect(rateLimitResetAt(h({ "retry-after": "2.25" }), NOW)).toBe(NOW + 2250);
+    expect(rateLimitResetAt(h({ "retry-after": "   ", "x-ratelimit-reset": "1800000000" }), NOW)).toBe(
+      1_800_000_000_000,
+    );
+    expect(rateLimitResetAt(h({ "x-ratelimit-reset": "  1800000000  " }), NOW)).toBe(1_800_000_000_000);
+  });
+
+  it("formats secondary rate limits and exact rate-limit hints with token or reset header", () => {
+    expect(isRateLimitResponse(403, h({ "x-ratelimit-remaining": "0" }), "{}")).toBe(true);
+    expect(isRateLimitResponse(403, h(), '{"message":"Secondary Rate Limit Exceeded"}')).toBe(true);
+    expect(githubErrorMessage(403, h(), '{"message":"Secondary Rate Limit Exceeded"}', false, NOW)).toBe(
+      "GitHub rate limit hit; resets at an unknown time; set GITHUB_TOKEN to raise the limit",
+    );
+    const resetSec = Math.floor(NOW / 1000) + 60;
+    expect(githubErrorMessage(429, h({ "x-ratelimit-reset": String(resetSec) }), "{}", true, NOW)).toBe(
+      `GitHub rate limit hit; resets at ${new Date(resetSec * 1000).toISOString()}; authenticated limit reached, wait before retrying`,
+    );
   });
 });
