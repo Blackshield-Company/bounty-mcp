@@ -120,6 +120,28 @@ describe("getText", () => {
     expect((err as Error).message).toBe("GitHub request timed out after 5s");
   });
 
+  it("rejects at timeout even when fetch or body read ignores the abort signal", async () => {
+    vi.useFakeTimers();
+    const hangingFetch: FetchLike = () => new Promise<Response>(() => {});
+    const hangingBody: FetchLike = async () =>
+      new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 });
+
+    for (const fetchImpl of [hangingFetch, hangingBody]) {
+      let outcome: unknown = "pending";
+      void getText(fetchImpl, "https://example.com", {}, 5_000, "Opire").then(
+        (value) => {
+          outcome = value;
+        },
+        (err: unknown) => {
+          outcome = err;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(outcome).toBeInstanceOf(SourceError);
+      expect((outcome as Error).message).toBe("Opire request timed out after 5s");
+    }
+  });
+
   it("clears the timer once the body has been read", async () => {
     vi.useFakeTimers();
     let signal: AbortSignal | null | undefined;

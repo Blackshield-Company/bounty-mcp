@@ -27,18 +27,30 @@ export async function getText(
   label: string,
 ): Promise<HttpResult> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timeoutMessage = `${label} request timed out after ${Math.round(timeoutMs / 1000)}s`;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new SourceError(timeoutMessage));
+    }, timeoutMs);
+  });
   try {
-    const res = await fetchImpl(url, { method: "GET", headers, signal: controller.signal });
-    const body = await res.text();
-    return { status: res.status, ok: res.ok, headers: res.headers, body };
+    return await Promise.race([
+      (async (): Promise<HttpResult> => {
+        const res = await fetchImpl(url, { method: "GET", headers, signal: controller.signal });
+        const body = await res.text();
+        return { status: res.status, ok: res.ok, headers: res.headers, body };
+      })(),
+      timeout,
+    ]);
   } catch (err) {
     if (controller.signal.aborted) {
-      throw new SourceError(`${label} request timed out after ${Math.round(timeoutMs / 1000)}s`);
+      throw new SourceError(timeoutMessage);
     }
     throw new SourceError(`${label} request failed: ${describe(err)}`);
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
