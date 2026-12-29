@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { runSelftest } from "./selftest.js";
 import { createServer } from "./server.js";
@@ -23,23 +25,27 @@ Environment:
                 10 to 30 requests/minute (the client-side limiter allows 25).
 `;
 
-async function main(argv: string[]): Promise<number | null> {
+function unknownArgument(arg: string): number {
+  process.stderr.write(`Unknown argument: ${arg}\n\n${USAGE}`);
+  return 2;
+}
+
+export async function main(argv: string[]): Promise<number | null> {
   const [arg, ...rest] = argv;
-  if (arg === "--help" || arg === "-h") {
-    process.stdout.write(USAGE);
-    return 0;
-  }
-  if (arg === "--version" || arg === "-v") {
-    process.stdout.write(`${VERSION}\n`);
-    return 0;
-  }
-  if (arg === "--selftest") {
+  if (arg === "--help" || arg === "-h" || arg === "--version" || arg === "-v" || arg === "--selftest") {
+    const extra = rest[0];
+    if (extra !== undefined) return unknownArgument(extra);
+    if (arg === "--help" || arg === "-h") {
+      process.stdout.write(USAGE);
+      return 0;
+    }
+    if (arg === "--version" || arg === "-v") {
+      process.stdout.write(`${VERSION}\n`);
+      return 0;
+    }
     return runSelftest();
   }
-  if (arg !== undefined || rest.length > 0) {
-    process.stderr.write(`Unknown argument: ${arg}\n\n${USAGE}`);
-    return 2;
-  }
+  if (arg !== undefined) return unknownArgument(arg);
   const server = createServer();
   await server.connect(new StdioServerTransport());
   // stdout carries the MCP protocol; diagnostics go to stderr only.
@@ -47,12 +53,24 @@ async function main(argv: string[]): Promise<number | null> {
   return null;
 }
 
-main(process.argv.slice(2)).then(
-  (code) => {
-    if (code !== null) process.exitCode = code;
-  },
-  (err: unknown) => {
-    console.error(err instanceof Error ? (err.stack ?? err.message) : String(err));
-    process.exitCode = 1;
-  },
-);
+function isDirectRun(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  main(process.argv.slice(2)).then(
+    (code) => {
+      if (code !== null) process.exitCode = code;
+    },
+    (err: unknown) => {
+      console.error(err instanceof Error ? (err.stack ?? err.message) : String(err));
+      process.exitCode = 1;
+    },
+  );
+}
