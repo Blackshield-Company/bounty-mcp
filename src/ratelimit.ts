@@ -48,8 +48,8 @@ export class RateLimiter {
     const t = this.now();
     this.prune(t);
     if (this.stamps.length >= this.limit) {
-      const oldest = this.stamps[0] as number;
-      throw new RateLimitError(oldest + this.windowMs - t);
+      const oldest = this.stamps[0];
+      throw new RateLimitError(oldest === undefined ? this.windowMs : oldest + this.windowMs - t);
     }
     this.stamps.push(t);
   }

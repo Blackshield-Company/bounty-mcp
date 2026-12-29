@@ -1,12 +1,12 @@
 import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, describe, expect, it } from "vitest";
-import { createServer, type ServerDeps } from "../src/server.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createClients, createServer, searchAllSources, type ServerDeps } from "../src/server.js";
 import { runSelftest } from "../src/selftest.js";
 import type { Bounty } from "../src/types.js";
 import { VERSION } from "../src/version.js";
-import { fixtureFetch, jsonResponse, mockFetch } from "./helpers.js";
+import { fixtureFetch, headerOf, jsonResponse, mockFetch } from "./helpers.js";
 
 let client: Client | undefined;
 
@@ -197,6 +197,122 @@ describe("MCP server", () => {
     const res = await c.callTool({ name: "search_github_bounties", arguments: { limit: 500 } });
     expect(res.isError).toBe(true);
   });
+
+  it("search_opire_rewards errors come back as isError results", async () => {
+    const c = await connect({ fetch: mockFetch(() => jsonResponse({}, 503)).fetch });
+    const res = await c.callTool({ name: "search_opire_rewards", arguments: {} });
+    expect(res.isError).toBe(true);
+    expect(text(res)).toContain("search_opire_rewards failed: Opire API error 503");
+  });
+
+  it("search_bounties returns github results with a warning when opire fails", async () => {
+    const upstream = fixtureFetch();
+    const m = mockFetch((url) =>
+      url.startsWith("https://api.opire.dev/") ? jsonResponse({}, 503) : upstream.fetch(url),
+    );
+    const c = await connect({ fetch: m.fetch });
+    const res = await c.callTool({ name: "search_bounties", arguments: {} });
+    expect(res.isError).toBeFalsy();
+    const p = payload(res);
+    expect(p.results).toHaveLength(3);
+    expect(p.results.every((r) => r.source === "github")).toBe(true);
+    expect(p.warnings).toEqual([expect.stringContaining("opire: Opire API error 503")]);
+  });
+
+  it("search_bounties fails when every selected source fails, even if an unselected one is healthy", async () => {
+    const c = await connect({ fetch: githubDown().fetch });
+    const res = await c.callTool({ name: "search_bounties", arguments: { sources: ["github"] } });
+    expect(res.isError).toBe(true);
+    expect(text(res)).toContain("all sources failed");
+    expect(text(res)).not.toContain("opire:");
+  });
+
+  it("search_bounties queries a duplicated selected source only once", async () => {
+    const m = fixtureFetch();
+    const c = await connect({ fetch: m.fetch });
+    const res = await c.callTool({
+      name: "search_bounties",
+      arguments: { sources: ["github", "github"] },
+    });
+    expect(res.isError).toBeFalsy();
+    expect(m.calls.filter((call) => call.url.startsWith("https://api.github.com/"))).toHaveLength(1);
+    expect(m.calls.filter((call) => call.url.startsWith("https://api.opire.dev/"))).toHaveLength(0);
+    expect(payload(res).results).toHaveLength(3);
+  });
+
+  it("search_bounties is not an error when sources succeed with zero results", async () => {
+    const m = mockFetch((url) =>
+      url.startsWith("https://api.opire.dev/") ? jsonResponse([]) : jsonResponse({ items: [] }),
+    );
+    const c = await connect({ fetch: m.fetch });
+    const res = await c.callTool({ name: "search_bounties", arguments: {} });
+    expect(res.isError).toBeFalsy();
+    expect(payload(res)).toEqual({ count: 0, results: [] });
+  });
+
+  it("rejects invalid search_bounties arguments without calling upstream", async () => {
+    const m = fixtureFetch();
+    const c = await connect({ fetch: m.fetch });
+    for (const args of [
+      { limit: 0 },
+      { limit: 1.5 },
+      { min_amount_usd: -1 },
+      { sources: [] },
+      { sources: ["gitlab"] },
+    ]) {
+      const res = await c.callTool({ name: "search_bounties", arguments: args });
+      expect(res.isError).toBe(true);
+    }
+    expect(m.calls).toHaveLength(0);
+  });
+});
+
+describe("createClients and searchAllSources", () => {
+  it("uses GITHUB_TOKEN from the environment unless githubToken overrides it", async () => {
+    const prev = process.env.GITHUB_TOKEN;
+    try {
+      process.env.GITHUB_TOKEN = "env-token";
+      const m1 = fixtureFetch();
+      await createClients({ fetch: m1.fetch }).github.search({});
+      expect(headerOf(m1.calls[0]?.init, "authorization")).toBe("Bearer env-token");
+
+      const m2 = fixtureFetch();
+      await createClients({ fetch: m2.fetch, githubToken: "" }).github.search({});
+      expect(headerOf(m2.calls[0]?.init, "authorization")).toBeNull();
+    } finally {
+      if (prev === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prev;
+    }
+  });
+
+  it("treats an empty sources array as all sources and dedupes repeated ones", async () => {
+    const clients = createClients({ fetch: fixtureFetch().fetch, githubToken: "" });
+    const ghSpy = vi.spyOn(clients.github, "search");
+    const opSpy = vi.spyOn(clients.opire, "search");
+
+    const all = await searchAllSources(clients, { sources: [] });
+    expect(ghSpy).toHaveBeenCalledTimes(1);
+    expect(opSpy).toHaveBeenCalledTimes(1);
+    expect(all.results).toHaveLength(6);
+    expect(all.warnings).toEqual([]);
+    expect(all.allFailed).toBe(false);
+
+    ghSpy.mockClear();
+    opSpy.mockClear();
+    const onlyOpire = await searchAllSources(clients, { sources: ["opire", "opire"] });
+    expect(ghSpy).not.toHaveBeenCalled();
+    expect(opSpy).toHaveBeenCalledTimes(1);
+    expect(onlyOpire.results.length).toBeGreaterThan(0);
+  });
+
+  it("formats non-Error rejection reasons in warnings", async () => {
+    const clients = createClients({ fetch: fixtureFetch().fetch, githubToken: "" });
+    vi.spyOn(clients.github, "search").mockRejectedValue("string failure");
+    const r = await searchAllSources(clients, {});
+    expect(r.allFailed).toBe(false);
+    expect(r.warnings).toEqual(["github: string failure"]);
+    expect(r.results.length).toBeGreaterThan(0);
+  });
 });
 
 describe("runSelftest", () => {
@@ -218,5 +334,37 @@ describe("runSelftest", () => {
     });
     expect(code).toBe(1);
     expect(lines.at(-1)).toBe("selftest: 0/2 sources OK");
+  });
+
+  it("exits 0 when both sources succeed and formats singular and zero counts", async () => {
+    const m = mockFetch((url) =>
+      url.startsWith("https://api.opire.dev/")
+        ? jsonResponse([])
+        : jsonResponse({
+            items: [{ title: "Only one", html_url: "https://github.com/o/r/issues/1", labels: [] }],
+          }),
+    );
+    const lines: string[] = [];
+    const code = await runSelftest({ fetch: m.fetch, githubToken: "", write: (l) => lines.push(l) });
+    expect(code).toBe(0);
+    expect(lines).toEqual([
+      "github: OK 1 result (first: Only one https://github.com/o/r/issues/1)",
+      "opire: OK 0 results",
+      "selftest: 2/2 sources OK",
+    ]);
+  });
+
+  it("writes newline-terminated report lines to stdout by default", async () => {
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      const code = await runSelftest({ fetch: fixtureFetch().fetch, githubToken: "" });
+      expect(code).toBe(0);
+      const written = spy.mock.calls.map((c) => String(c[0]));
+      expect(written).toHaveLength(3);
+      expect(written.every((w) => w.endsWith("\n"))).toBe(true);
+      expect(written[2]).toBe("selftest: 2/2 sources OK\n");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

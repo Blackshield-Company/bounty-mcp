@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { filterOpire, mapOpireRewards, OPIRE_REWARDS_URL, OpireClient } from "../src/opire.js";
-import { fixture, fixtureFetch, jsonResponse, mockFetch } from "./helpers.js";
+import {
+  filterOpire,
+  mapOpireRewards,
+  matchesKeywords,
+  matchesLanguage,
+  OPIRE_REWARDS_URL,
+  OpireClient,
+} from "../src/opire.js";
+import type { Bounty } from "../src/types.js";
+import { fixture, fixtureFetch, headerOf, jsonResponse, mockFetch } from "./helpers.js";
 
 const raw = fixture<Record<string, unknown>[]>("opire-rewards.json");
 
@@ -63,6 +71,74 @@ describe("mapOpireRewards", () => {
   it("rejects a non-array payload", () => {
     expect(() => mapOpireRewards({ items: [] })).toThrow("Opire returned an unexpected response");
   });
+
+  it("reads numeric-string createdAt values as epoch milliseconds", () => {
+    const ms = 1780194646040;
+    const items = mapOpireRewards([
+      { title: "epoch string", url: "https://github.com/a/b/issues/1", createdAt: String(ms) },
+      { title: "padded epoch", url: "https://github.com/a/b/issues/2", createdAt: `  ${ms}  ` },
+      { title: "epoch zero", url: "https://github.com/a/b/issues/3", createdAt: "0" },
+      { title: "iso offset", url: "https://github.com/a/b/issues/4", createdAt: "2026-01-02T03:04:05+02:00" },
+    ]);
+    expect(items.map((i) => i.created_at)).toEqual([
+      new Date(ms).toISOString(),
+      new Date(ms).toISOString(),
+      "1970-01-01T00:00:00.000Z",
+      "2026-01-02T01:04:05.000Z",
+    ]);
+  });
+
+  it("drops empty or out-of-range dates and malformed prices", () => {
+    const items = mapOpireRewards([
+      { title: "empty date", url: "https://github.com/a/b/issues/1", createdAt: "" },
+      { title: "overflow date", url: "https://github.com/a/b/issues/2", createdAt: 9e15 },
+      {
+        title: "bad price value",
+        url: "https://github.com/a/b/issues/3",
+        createdAt: 0,
+        pendingPrice: { value: "lots", unit: "USD_CENT" },
+      },
+      {
+        title: "zero price",
+        url: "https://github.com/a/b/issues/4",
+        createdAt: 0,
+        pendingPrice: { value: 0, unit: "USD_CENT" },
+      },
+    ]);
+    expect(items.map((i) => i.title)).toEqual(["bad price value", "zero price"]);
+    expect(items[0]?.amount_usd).toBeNull();
+    expect(items[0]?.currency_raw).toBeUndefined();
+    expect(items[1]?.amount_usd).toBe(0);
+  });
+
+  it("derives repo from GitHub URL first, then org/project fields", () => {
+    const items = mapOpireRewards([
+      {
+        title: "gh url wins",
+        url: "https://github.com/real/repo/issues/1",
+        createdAt: 1,
+        organization: { name: "org" },
+        project: { name: "proj" },
+      },
+      {
+        title: "org and project",
+        url: "https://example.com/1",
+        createdAt: 1,
+        organization: { name: "org" },
+        project: { name: "proj" },
+      },
+      { title: "org only", url: "https://example.com/2", createdAt: 1, organization: { name: "org" } },
+      { title: "project only", url: "https://example.com/3", createdAt: 1, project: { name: "proj" } },
+      { title: "neither", url: "https://example.com/4", createdAt: 1 },
+    ]);
+    expect(items.map((i) => i.repo)).toEqual([
+      "real/repo",
+      "org/proj",
+      "org",
+      "proj",
+      "",
+    ]);
+  });
 });
 
 describe("filterOpire", () => {
@@ -106,6 +182,35 @@ describe("filterOpire", () => {
   });
 });
 
+describe("matchesKeywords / matchesLanguage", () => {
+  const b: Bounty = {
+    title: "Fix parser crash",
+    repo: "acme/tools",
+    url: "https://github.com/acme/tools/issues/1",
+    labels: ["opire", "Rust"],
+    created_at: "2026-01-01T00:00:00.000Z",
+    amount_usd: 10,
+    source: "opire",
+    languages: ["Rust"],
+  };
+
+  it("matches terms spread across title, repo and labels", () => {
+    expect(matchesKeywords(b, "parser ACME rust")).toBe(true);
+    expect(matchesKeywords(b, "parser missingword")).toBe(false);
+    expect(matchesKeywords(b, undefined)).toBe(true);
+    expect(matchesKeywords(b, "   ")).toBe(true);
+  });
+
+  it("matches language case-insensitively with exact names", () => {
+    expect(matchesLanguage(b, " rust ")).toBe(true);
+    expect(matchesLanguage(b, "rustacean")).toBe(false);
+    expect(matchesLanguage(b, undefined)).toBe(true);
+    expect(matchesLanguage(b, "  ")).toBe(true);
+    expect(matchesLanguage({ ...b, languages: undefined }, "rust")).toBe(false);
+    expect(matchesLanguage({ ...b, languages: undefined }, "  ")).toBe(true);
+  });
+});
+
 describe("OpireClient.search", () => {
   it("fetches the rewards endpoint", async () => {
     const m = fixtureFetch();
@@ -139,5 +244,21 @@ describe("OpireClient.search", () => {
     await expect(new OpireClient({ fetch: hang, timeoutMs: 10 }).search({})).rejects.toThrow(
       "Opire request timed out",
     );
+  });
+
+  it("sends JSON accept and user-agent headers", async () => {
+    const m = fixtureFetch();
+    await new OpireClient({ fetch: m.fetch }).search({});
+    expect(headerOf(m.calls[0]?.init, "accept")).toBe("application/json");
+    expect(headerOf(m.calls[0]?.init, "user-agent")).toMatch(/^bounty-mcp\/\d+\.\d+\.\d+$/);
+  });
+
+  it("formats empty-body HTTP errors without a colon and rejects non-array JSON", async () => {
+    await expect(
+      new OpireClient({ fetch: mockFetch(() => new Response("", { status: 502 })).fetch }).search({}),
+    ).rejects.toThrow(/^Opire API error 502$/);
+    await expect(
+      new OpireClient({ fetch: mockFetch(() => jsonResponse({ rewards: [] })).fetch }).search({}),
+    ).rejects.toThrow("Opire returned an unexpected response (expected a JSON array)");
   });
 });

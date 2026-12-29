@@ -40,7 +40,16 @@ const RewardSchema = z.object({
 type Reward = z.infer<typeof RewardSchema>;
 
 function toIso(createdAt: number | string): string | null {
-  const d = new Date(createdAt);
+  let d: Date;
+  if (typeof createdAt === "number") {
+    d = new Date(createdAt);
+  } else if (/^[+-]?\d+(?:\.\d+)?$/.test(createdAt.trim())) {
+    // Numeric strings are epoch ms like numbers; new Date("1700000000000") is Invalid Date
+    // and new Date("0") is read as the year 2000.
+    d = new Date(Number(createdAt));
+  } else {
+    d = new Date(createdAt);
+  }
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
