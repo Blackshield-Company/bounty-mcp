@@ -3,14 +3,18 @@ import {
   BOUNTY_LABEL_QUALIFIER,
   buildGithubQuery,
   buildGithubUrl,
+  clampLimit,
+  githubErrorMessage,
   GITHUB_MAX_PER_PAGE,
   GithubClient,
   isPrivateItem,
+  isRateLimitResponse,
   mapGithubItem,
   perPageFor,
   rateLimitResetAt,
 } from "../src/github.js";
 import { RateLimiter } from "../src/ratelimit.js";
+import { SourceError } from "../src/types.js";
 import { fixtureFetch, fixtureText, headerOf, jsonResponse, mockFetch } from "./helpers.js";
 
 const NOW = Date.parse("2026-10-24T12:00:00Z");
@@ -46,8 +50,29 @@ describe("query building", () => {
     expect(perPageFor({ limit: 20 })).toBe(20);
     expect(perPageFor({ limit: 20, min_amount_usd: 50 })).toBe(40);
     expect(perPageFor({ limit: 50, min_amount_usd: 50 })).toBe(100);
+    expect(perPageFor({ limit: 45, min_amount_usd: 1 })).toBe(90);
+    expect(perPageFor({ limit: 50, min_amount_usd: 0 })).toBe(50);
     expect(perPageFor({})).toBe(20);
     expect(perPageFor({ limit: 500 })).toBe(50);
+  });
+
+  it("clamps limits to 1-50 and defaults non-finite values to 20", () => {
+    expect(clampLimit(undefined)).toBe(20);
+    expect(clampLimit(Number.NaN)).toBe(20);
+    expect(clampLimit(Number.POSITIVE_INFINITY)).toBe(20);
+    expect(clampLimit(0)).toBe(1);
+    expect(clampLimit(-10)).toBe(1);
+    expect(clampLimit(3.9)).toBe(3);
+    expect(clampLimit(1)).toBe(1);
+    expect(clampLimit(50)).toBe(50);
+    expect(clampLimit(1_000)).toBe(50);
+  });
+
+  it("skips empty or quote-only languages and strips embedded quotes", () => {
+    expect(buildGithubQuery({ language: "   " })).not.toContain("language:");
+    expect(buildGithubQuery({ language: '""' })).not.toContain("language:");
+    expect(buildGithubQuery({ language: ' "C++" ' })).toContain("language:C++");
+    expect(buildGithubQuery({ language: 'my "lang" name' })).toContain('language:"my lang name"');
   });
 });
 
@@ -81,6 +106,41 @@ describe("mapping", () => {
 
   it("records the requested language", () => {
     expect(mapGithubItem(items[0]!, "TypeScript")?.languages).toEqual(["TypeScript"]);
+    expect(mapGithubItem(items[0]!, "   ")?.languages).toBeUndefined();
+  });
+
+  it("normalizes labels, repo fallback and missing fields", () => {
+    const m = mapGithubItem({
+      title: "t",
+      html_url: "https://github.com/html-owner/html-repo/issues/5",
+      repository_url: "https://api.github.com/repos/api-owner/api-repo",
+      labels: [{ name: "bounty" }, "bug", { name: 5 }, null],
+      body: 123,
+      created_at: null,
+    });
+    expect(m).toMatchObject({
+      repo: "api-owner/api-repo",
+      labels: ["bounty", "bug"],
+      created_at: "",
+      amount_usd: null,
+    });
+
+    const fallback = mapGithubItem({
+      title: "t",
+      html_url: "https://github.com/html-owner/html-repo/issues/5",
+      repository_url: "not a url",
+      labels: "bounty",
+    });
+    expect(fallback?.repo).toBe("html-owner/html-repo");
+    expect(fallback?.labels).toEqual([]);
+    expect(mapGithubItem({ html_url: "https://github.com/o/r/issues/1" })).toBeNull();
+  });
+
+  it("handles malformed repository visibility metadata conservatively", () => {
+    expect(isPrivateItem({ repository: null })).toBe(false);
+    expect(isPrivateItem({ repository: "private" })).toBe(false);
+    expect(isPrivateItem({ repository: { visibility: "public" } })).toBe(false);
+    expect(isPrivateItem({ repository: { visibility: "internal" } })).toBe(true);
   });
 });
 
@@ -245,6 +305,52 @@ describe("GithubClient.search", () => {
     expect(new GithubClient({}).limiter.limit).toBe(10);
     expect(new GithubClient({ token: "t" }).limiter.limit).toBe(25);
   });
+
+  it("rejects unexpected JSON payloads and skips non-object items", async () => {
+    for (const payload of [null, 42, "str", [], {}, { items: null }]) {
+      const client = new GithubClient({
+        fetch: mockFetch(() => new Response(JSON.stringify(payload), { status: 200 })).fetch,
+      });
+      await expect(client.search({})).rejects.toThrow(
+        "GitHub returned an unexpected response (no items array)",
+      );
+    }
+    const m = mockFetch(() =>
+      jsonResponse({
+        items: [null, 42, "str", {}, { title: "ok", html_url: "https://github.com/o/r/issues/1" }],
+      }),
+    );
+    const results = await new GithubClient({ fetch: m.fetch }).search({});
+    expect(results.map((r) => r.title)).toEqual(["ok"]);
+  });
+
+  it("does not throw RangeError or lock cooldown on out-of-range rate-limit headers", async () => {
+    let fail = true;
+    const m = mockFetch(() =>
+      fail
+        ? jsonResponse({ message: "slow down" }, 429, { "retry-after": "99999999999999999999" })
+        : jsonResponse(fixtureText("github-search.json")),
+    );
+    const client = new GithubClient({ fetch: m.fetch, now: () => NOW });
+    const err = await client.search({}).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SourceError);
+    expect((err as Error).message).toContain("resets at an unknown time");
+
+    fail = false;
+    await expect(client.search({})).resolves.toHaveLength(3);
+    expect(m.calls).toHaveLength(2);
+  });
+
+  it("ignores cooldown when reset time is already in the past", async () => {
+    const pastReset = Math.floor(NOW / 1000) - 10;
+    const m = mockFetch(() =>
+      jsonResponse({ message: "rate limit" }, 429, { "x-ratelimit-reset": String(pastReset) }),
+    );
+    const client = new GithubClient({ fetch: m.fetch, now: () => NOW });
+    await expect(client.search({})).rejects.toThrow("GitHub rate limit hit");
+    await expect(client.search({})).rejects.toThrow("GitHub rate limit hit");
+    expect(m.calls).toHaveLength(2);
+  });
 });
 
 describe("rateLimitResetAt", () => {
@@ -270,6 +376,52 @@ describe("rateLimitResetAt", () => {
   it("returns null when nothing usable is present", () => {
     expect(rateLimitResetAt(h({}), NOW)).toBeNull();
     expect(rateLimitResetAt(h({ "retry-after": "soon", "x-ratelimit-reset": "x" }), NOW)).toBeNull();
+  });
+
+  it("prefers an HTTP-date retry-after over x-ratelimit-reset", () => {
+    const at = NOW + 60_000;
+    expect(
+      rateLimitResetAt(h({ "retry-after": new Date(at).toUTCString(), "x-ratelimit-reset": "1800000000" }), NOW),
+    ).toBe(at);
+  });
+
+  it("ignores out-of-range timestamps and falls back to x-ratelimit-reset", () => {
+    expect(rateLimitResetAt(h({ "retry-after": "9".repeat(40), "x-ratelimit-reset": "1800000000" }), NOW)).toBe(
+      1_800_000_000_000,
+    );
+    expect(rateLimitResetAt(h({ "x-ratelimit-reset": "9".repeat(40) }), NOW)).toBeNull();
+  });
+});
+
+describe("githubErrorMessage and isRateLimitResponse", () => {
+  const h = (init: Record<string, string> = {}) => new Headers(init);
+
+  it("classifies 403 rate limits by remaining, retry-after or body message", () => {
+    expect(isRateLimitResponse(429, h(), "")).toBe(true);
+    expect(isRateLimitResponse(403, h({ "retry-after": "10", "x-ratelimit-remaining": "5" }), "{}")).toBe(true);
+    expect(
+      isRateLimitResponse(
+        403,
+        h(),
+        JSON.stringify({ message: "Forbidden", errors: [{ message: "API rate limit exceeded" }] }),
+      ),
+    ).toBe(true);
+    expect(isRateLimitResponse(403, h({ "x-ratelimit-remaining": "5" }), '{"message":"Forbidden"}')).toBe(false);
+    expect(isRateLimitResponse(500, h({ "retry-after": "10" }), "oops")).toBe(false);
+  });
+
+  it("formats status-specific details without dangling separators", () => {
+    expect(githubErrorMessage(401, h(), "{}", false, NOW)).toBe(
+      "GitHub rejected the credentials (401); GITHUB_TOKEN is invalid or expired",
+    );
+    expect(githubErrorMessage(403, h(), "Forbidden", false, NOW)).toBe(
+      "GitHub refused the request (403): Forbidden",
+    );
+    expect(githubErrorMessage(403, h(), "Forbidden", true, NOW)).toContain("check that GITHUB_TOKEN");
+    expect(githubErrorMessage(500, h(), '{"message":123}', false, NOW)).toBe("GitHub API error 500");
+    expect(githubErrorMessage(422, h(), '{"errors":[null,"x",{"message":1}]}', false, NOW)).toBe(
+      "GitHub rejected the search query (422); check the language and keywords",
+    );
   });
 });
 

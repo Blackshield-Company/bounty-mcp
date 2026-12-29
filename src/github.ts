@@ -51,7 +51,8 @@ function qualifierValue(v: string): string {
 export function buildGithubQuery(p: GithubSearchParams): string {
   // is:public: a token that can see private repositories must not surface them.
   const parts = ["is:issue", "is:open", "is:public", BOUNTY_LABEL_QUALIFIER];
-  if (p.language?.trim()) parts.push(`language:${qualifierValue(p.language)}`);
+  const lang = p.language ? qualifierValue(p.language) : "";
+  if (lang) parts.push(`language:${lang}`);
   if (p.keywords?.trim()) parts.push(p.keywords.trim());
   return parts.join(" ");
 }
@@ -151,16 +152,26 @@ function apiMessage(body: string): string {
  * Retry-After may be delta-seconds or an HTTP-date; x-ratelimit-reset is
  * epoch seconds.
  */
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+function toRepresentableMs(ms: number): number | null {
+  return Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS ? ms : null;
+}
+
 export function rateLimitResetAt(headers: Headers, now: number): number | null {
   const retryAfter = headers.get("retry-after")?.trim();
   if (retryAfter) {
     // Checked before Date.parse, which reads "30" as the year 2030.
-    if (/^\d+(?:\.\d+)?$/.test(retryAfter)) return now + Number(retryAfter) * 1000;
-    const date = Date.parse(retryAfter);
-    if (!Number.isNaN(date)) return date;
+    if (/^\d+(?:\.\d+)?$/.test(retryAfter)) {
+      const ms = toRepresentableMs(now + Number(retryAfter) * 1000);
+      if (ms !== null) return ms;
+    } else {
+      const date = Date.parse(retryAfter);
+      if (!Number.isNaN(date)) return date;
+    }
   }
   const reset = headers.get("x-ratelimit-reset")?.trim();
-  if (reset && /^\d+$/.test(reset)) return Number(reset) * 1000;
+  if (reset && /^\d+$/.test(reset)) return toRepresentableMs(Number(reset) * 1000);
   return null;
 }
 
@@ -178,7 +189,8 @@ function rateLimitMessage(resetAt: number | null, hasToken: boolean): string {
   const hint = hasToken
     ? "authenticated limit reached, wait before retrying"
     : "set GITHUB_TOKEN to raise the limit";
-  const when = resetAt === null ? "an unknown time" : new Date(resetAt).toISOString();
+  const d = resetAt === null ? null : new Date(resetAt);
+  const when = d && !Number.isNaN(d.getTime()) ? d.toISOString() : "an unknown time";
   return `GitHub rate limit hit; resets at ${when}; ${hint}`;
 }
 
