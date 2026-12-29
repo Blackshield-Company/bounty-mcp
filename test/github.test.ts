@@ -109,6 +109,12 @@ describe("mapping", () => {
     expect(mapGithubItem(items[0]!, "   ")?.languages).toBeUndefined();
   });
 
+  it("normalizes quoted languages and leaves quote-only languages unset", () => {
+    expect(mapGithubItem(items[0]!, ' "C++" ')?.languages).toEqual(["C++"]);
+    expect(mapGithubItem(items[0]!, 'my "lang" name')?.languages).toEqual(["my lang name"]);
+    expect(mapGithubItem(items[0]!, '""')?.languages).toBeUndefined();
+  });
+
   it("normalizes labels, repo fallback and missing fields", () => {
     const m = mapGithubItem({
       title: "t",

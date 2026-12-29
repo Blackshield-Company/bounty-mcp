@@ -227,6 +227,19 @@ describe("MCP server", () => {
     expect(text(res)).not.toContain("opire:");
   });
 
+  it("search_bounties applies quoted language filters consistently across sources", async () => {
+    const c = await connect({ fetch: fixtureFetch().fetch });
+    const rust = await c.callTool({ name: "search_bounties", arguments: { language: '"Rust"' } });
+    const rustResults = payload(rust).results;
+    expect(rustResults.some((r) => r.source === "opire")).toBe(true);
+    expect(rustResults.filter((r) => r.source === "github").every((r) => r.languages?.includes("Rust"))).toBe(true);
+
+    const quoteOnly = await c.callTool({ name: "search_bounties", arguments: { language: '""' } });
+    const allResults = payload(quoteOnly).results;
+    expect(allResults).toHaveLength(6);
+    expect(allResults.filter((r) => r.source === "github").every((r) => r.languages === undefined)).toBe(true);
+  });
+
   it("search_bounties queries a duplicated selected source only once", async () => {
     const m = fixtureFetch();
     const c = await connect({ fetch: m.fetch });

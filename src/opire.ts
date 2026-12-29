@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { clampLimit, type SearchOptions } from "./github.js";
+import { clampLimit, normalizeLanguage, type SearchOptions } from "./github.js";
 import { getText, parseJson, repoFromGithubUrl } from "./http.js";
 import { applyMinAmount, sortBounties } from "./merge.js";
 import { SourceError, type Bounty, type FetchLike } from "./types.js";
@@ -102,7 +102,7 @@ export function matchesKeywords(b: Bounty, keywords: string | undefined): boolea
 }
 
 export function matchesLanguage(b: Bounty, language: string | undefined): boolean {
-  const want = language?.trim().toLowerCase();
+  const want = normalizeLanguage(language).toLowerCase();
   if (!want) return true;
   return (b.languages ?? []).some((l) => l.toLowerCase() === want);
 }

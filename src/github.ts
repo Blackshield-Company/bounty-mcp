@@ -43,8 +43,12 @@ export interface SearchOptions {
   candidates?: boolean;
 }
 
+export function normalizeLanguage(language: string | undefined): string {
+  return language ? language.trim().replace(/"/g, "").trim() : "";
+}
+
 function qualifierValue(v: string): string {
-  const clean = v.trim().replace(/"/g, "");
+  const clean = normalizeLanguage(v);
   return /\s/.test(clean) ? `"${clean}"` : clean;
 }
 
@@ -130,7 +134,8 @@ export function mapGithubItem(item: GithubIssue, language?: string): Bounty | nu
     source: "github",
   };
   // Issue search's language: qualifier matches the repository language.
-  if (language?.trim()) bounty.languages = [language.trim()];
+  const lang = normalizeLanguage(language);
+  if (lang) bounty.languages = [lang];
   return bounty;
 }
 

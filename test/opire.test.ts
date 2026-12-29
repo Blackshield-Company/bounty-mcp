@@ -209,6 +209,14 @@ describe("matchesKeywords / matchesLanguage", () => {
     expect(matchesLanguage({ ...b, languages: undefined }, "rust")).toBe(false);
     expect(matchesLanguage({ ...b, languages: undefined }, "  ")).toBe(true);
   });
+
+  it("ignores quotes around language filters and treats quote-only filters as unset", () => {
+    expect(matchesLanguage(b, '"rust"')).toBe(true);
+    expect(matchesLanguage(b, ' " Rust " ')).toBe(true);
+    expect(matchesLanguage(b, '""')).toBe(true);
+    expect(matchesLanguage({ ...b, languages: undefined }, '""')).toBe(true);
+    expect(matchesLanguage(b, '"python"')).toBe(false);
+  });
 });
 
 describe("OpireClient.search", () => {
