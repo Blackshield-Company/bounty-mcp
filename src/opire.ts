@@ -58,7 +58,7 @@ export function mapOpireReward(r: Reward): Bounty | null {
   if (!created_at) return null;
   const org = r.organization?.name;
   const proj = r.project?.name;
-  const repo = repoFromGithubUrl(r.url) ?? (org && proj ? `${org}/${proj}` : (proj ?? org ?? ""));
+  const repo = repoFromGithubUrl(r.url) ?? (org && proj ? `${org}/${proj}` : (proj || org || ""));
   const languages = r.programmingLanguages ?? [];
   const bounty: Bounty = {
     title: r.title,

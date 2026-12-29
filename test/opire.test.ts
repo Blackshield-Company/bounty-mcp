@@ -139,6 +139,33 @@ describe("mapOpireRewards", () => {
       "",
     ]);
   });
+
+  it("falls back to the non-empty organization or project name when the other name is empty", () => {
+    const items = mapOpireRewards([
+      {
+        title: "empty project name",
+        url: "https://example.com/1",
+        createdAt: 1,
+        organization: { name: "acme" },
+        project: { name: "" },
+      },
+      {
+        title: "empty org name",
+        url: "https://example.com/2",
+        createdAt: 1,
+        organization: { name: "" },
+        project: { name: "tool" },
+      },
+      {
+        title: "both empty",
+        url: "https://example.com/3",
+        createdAt: 1,
+        organization: { name: "" },
+        project: { name: "" },
+      },
+    ]);
+    expect(items.map((i) => i.repo)).toEqual(["acme", "tool", ""]);
+  });
 });
 
 describe("filterOpire", () => {
