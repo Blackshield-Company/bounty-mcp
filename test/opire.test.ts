@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   filterOpire,
   mapOpireRewards,
@@ -7,7 +7,7 @@ import {
   OPIRE_REWARDS_URL,
   OpireClient,
 } from "../src/opire.js";
-import type { Bounty } from "../src/types.js";
+import { SourceError, type Bounty } from "../src/types.js";
 import { fixture, fixtureFetch, headerOf, jsonResponse, mockFetch } from "./helpers.js";
 
 const raw = fixture<Record<string, unknown>[]>("opire-rewards.json");
@@ -294,6 +294,183 @@ describe("OpireClient.search", () => {
     ).rejects.toThrow(/^Opire API error 502$/);
     await expect(
       new OpireClient({ fetch: mockFetch(() => jsonResponse({ rewards: [] })).fetch }).search({}),
+    ).rejects.toThrow("Opire returned an unexpected response (expected a JSON array)");
+  });
+});
+
+describe("Opire additional schema, filter and client boundaries", () => {
+  it("falls back on malformed nested objects and parses signed numeric-string dates", () => {
+    const ms = 1780194646040;
+    const items = mapOpireRewards([
+      {
+        title: "bad org name type",
+        url: "https://example.com/a",
+        createdAt: -1000,
+        organization: { name: 42 },
+        project: { name: "proj" },
+      },
+      {
+        title: "plus string epoch",
+        url: "https://example.com/b",
+        createdAt: `+${ms}`,
+        pendingPrice: { value: 5000 },
+      },
+      { title: "string epoch overflow", url: "https://example.com/c", createdAt: "9000000000000000" },
+      {
+        title: "price unit wrong type",
+        url: "https://example.com/d",
+        createdAt: 0,
+        pendingPrice: { value: 1000, unit: 99 },
+      },
+      {
+        title: "languages mix",
+        url: "https://example.com/e",
+        createdAt: 0,
+        programmingLanguages: ["TypeScript", "Go"],
+      },
+      { title: 123, url: "https://example.com/f", createdAt: 0 },
+      { title: "boolean date", url: "https://example.com/g", createdAt: true },
+      {
+        title: "org object without name",
+        url: "https://example.com/h",
+        createdAt: 0,
+        organization: {},
+        project: { name: "proj" },
+      },
+      {
+        title: "project object without name",
+        url: "https://example.com/i",
+        createdAt: 0,
+        organization: { name: "acme" },
+        project: {},
+      },
+    ]);
+
+    expect(items.map((i) => i.title)).toEqual([
+      "bad org name type",
+      "plus string epoch",
+      "price unit wrong type",
+      "languages mix",
+      "org object without name",
+      "project object without name",
+    ]);
+    expect(items[0]).toMatchObject({
+      repo: "proj",
+      created_at: new Date(-1000).toISOString(),
+      amount_usd: null,
+      labels: ["opire"],
+    });
+    expect(items[1]).toMatchObject({
+      repo: "",
+      created_at: new Date(ms).toISOString(),
+      amount_usd: null,
+    });
+    expect(items[1]?.currency_raw).toBeUndefined();
+    expect(items[2]).toMatchObject({ amount_usd: null, created_at: new Date(0).toISOString() });
+    expect(items[2]?.currency_raw).toBeUndefined();
+    expect(items[3]).toMatchObject({ labels: ["opire", "TypeScript", "Go"], languages: ["TypeScript", "Go"] });
+    expect(items[4]?.repo).toBe("proj");
+    expect(items[5]?.repo).toBe("acme");
+  });
+
+  it("rejects all non-array payloads with a SourceError", () => {
+    for (const bad of [null, undefined, "[]", 42, { length: 0 }]) {
+      expect(() => mapOpireRewards(bad)).toThrow(SourceError);
+      expect(() => mapOpireRewards(bad)).toThrow("Opire returned an unexpected response (expected a JSON array)");
+    }
+  });
+
+  it("matches keywords only in title, repo and labels, independent of term order", () => {
+    const b: Bounty = {
+      title: "Fix crash",
+      repo: "acme/lib",
+      url: "https://example.com/1",
+      labels: ["opire", "help wanted"],
+      created_at: "2026-01-01T00:00:00.000Z",
+      amount_usd: 10,
+      source: "opire",
+      languages: ["Rust"],
+    };
+    expect(matchesKeywords(b, "wanted help")).toBe(true);
+    expect(matchesKeywords(b, "help wanted acme")).toBe(true);
+    expect(matchesKeywords(b, "help missing")).toBe(false);
+    expect(matchesKeywords(b, "lib")).toBe(true);
+    expect(matchesKeywords(b, "")).toBe(true);
+    expect(matchesKeywords({ ...b, labels: ["opire"] }, "rust")).toBe(false);
+  });
+
+  it("matches exact language names across multiple languages and filters accordingly", () => {
+    const base = mapOpireRewards(raw)[0]!;
+    const b: Bounty = { ...base, languages: ["TypeScript", "JavaScript"], labels: ["opire"] };
+    expect(matchesLanguage(b, "javascript")).toBe(true);
+    expect(matchesLanguage(b, "Java")).toBe(false);
+    expect(matchesLanguage(b, ' "TypeScript" ')).toBe(true);
+
+    const g1: Bounty = { ...base, title: "go one", amount_usd: 10, languages: ["Go"], labels: ["opire"] };
+    const g2: Bounty = { ...base, title: "go tools", amount_usd: 100, languages: ["Go Tools"], labels: ["opire"] };
+    const filtered = filterOpire([g1, g2], { language: "go" });
+    expect(filtered.map((i) => i.amount_usd)).toEqual([10]);
+  });
+
+  it("applies exact min_amount_usd boundaries and clamps invalid limits via filterOpire", () => {
+    const items = mapOpireRewards(raw);
+    expect(filterOpire(items, { min_amount_usd: 42 }).map((i) => i.amount_usd)).toEqual([100, 42]);
+    expect(filterOpire(items, { limit: 0 }).map((i) => i.amount_usd)).toEqual([100]);
+    expect(filterOpire(items, { limit: Number.NaN })).toHaveLength(3);
+
+    const zeroItem: Bounty = { ...items[0]!, title: "zero", amount_usd: 0 };
+    expect(filterOpire([zeroItem, ...items], { min_amount_usd: 0 }).map((i) => i.amount_usd)).toEqual([
+      100, 42, 20, 0,
+    ]);
+    expect(filterOpire([zeroItem, ...items], { min_amount_usd: 1 }).map((i) => i.amount_usd)).toEqual([100, 42, 20]);
+  });
+
+  it("uses global fetch by default and sends GET with JSON headers", async () => {
+    const fakeFetch = vi.fn(async (_url: string, _init?: RequestInit) => jsonResponse(raw));
+    vi.stubGlobal("fetch", fakeFetch);
+    try {
+      const results = await new OpireClient().search({ keywords: "rencfs" });
+      expect(fakeFetch).toHaveBeenCalledTimes(1);
+      const [url, init] = fakeFetch.mock.calls[0] as unknown as [string, RequestInit];
+      expect(url).toBe(OPIRE_REWARDS_URL);
+      expect(init?.method).toBe("GET");
+      expect(headerOf(init, "accept")).toBe("application/json");
+      expect(results.map((r) => r.repo)).toEqual(["radumarias/rencfs"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("trims and truncates error snippets and handles whitespace-only bodies", async () => {
+    const err1 = await new OpireClient({
+      fetch: mockFetch(() => new Response("   broken upstream   ", { status: 500 })).fetch,
+    })
+      .search({})
+      .catch((e: unknown) => e);
+    expect(err1).toBeInstanceOf(SourceError);
+    expect((err1 as Error).message).toBe("Opire API error 500: broken upstream");
+
+    const err2 = await new OpireClient({
+      fetch: mockFetch(() => new Response("e".repeat(250), { status: 502 })).fetch,
+    })
+      .search({})
+      .catch((e: unknown) => e);
+    expect((err2 as Error).message).toBe(`Opire API error 502: ${"e".repeat(200)}`);
+
+    const err3 = await new OpireClient({
+      fetch: mockFetch(() => new Response("  \n  ", { status: 503 })).fetch,
+    })
+      .search({})
+      .catch((e: unknown) => e);
+    expect((err3 as Error).message).toBe("Opire API error 503");
+  });
+
+  it("rejects a null JSON body on a successful HTTP response", async () => {
+    await expect(
+      new OpireClient({
+        fetch: mockFetch(() => new Response("null", { status: 200, headers: { "content-type": "application/json" } }))
+          .fetch,
+      }).search({}),
     ).rejects.toThrow("Opire returned an unexpected response (expected a JSON array)");
   });
 });
