@@ -45,9 +45,13 @@ function combine(a: Bounty, b: Bounty): Bounty {
 
 /** Merge duplicates (by normalized URL), preserving first-seen order. */
 export function dedupeBounties(items: readonly Bounty[]): Bounty[] {
-  const byKey = new Map<string, Bounty>();
+  const byKey = new Map<unknown, Bounty>();
   for (const item of items) {
     const key = normalizeUrl(item.url);
+    if (key === "") {
+      byKey.set({}, { ...item, sources: item.sources ?? [item.source] });
+      continue;
+    }
     const seen = byKey.get(key);
     byKey.set(key, seen ? combine(seen, item) : { ...item, sources: item.sources ?? [item.source] });
   }

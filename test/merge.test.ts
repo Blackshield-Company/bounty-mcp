@@ -66,6 +66,17 @@ describe("dedupeBounties", () => {
     expect(dedupeBounties([b({ source: "opire" })])[0]?.sources).toEqual(["opire"]);
   });
 
+  it("does not merge distinct items whose URLs are empty or blank", () => {
+    const out = dedupeBounties([
+      b({ url: "", title: "first", labels: ["a"], amount_usd: 10 }),
+      b({ url: "   ", title: "second", labels: ["b"], amount_usd: 20, source: "opire" }),
+      b({ url: "", title: "third" }),
+    ]);
+    expect(out.map((i) => i.title)).toEqual(["first", "second", "third"]);
+    expect(out.map((i) => i.labels)).toEqual([["a"], ["b"], []]);
+    expect(out[1]?.sources).toEqual(["opire"]);
+  });
+
   it("does not mutate input items and preserves first-seen order", () => {
     const a = b({ url: "https://github.com/o/r/issues/2", labels: ["x"] });
     const c = b({ url: "https://github.com/o/r/issues/1", labels: ["y"] });
