@@ -35,7 +35,9 @@ function combine(a: Bounty, b: Bounty): Bounty {
   };
   const languages = union(base.languages, other.languages);
   if (languages.length > 0) merged.languages = languages;
-  if (merged.currency_raw === undefined && other.currency_raw !== undefined) {
+  if (merged.amount_usd !== null) {
+    delete merged.currency_raw;
+  } else if (merged.currency_raw === undefined && other.currency_raw !== undefined) {
     merged.currency_raw = other.currency_raw;
   }
   return merged;

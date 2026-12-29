@@ -41,17 +41,28 @@ function toValue(num: string, k: string | undefined): number {
   return k ? n * 1000 : n;
 }
 
-/** All amounts found in `text`, ordered by position. */
+/** All amounts found in `text`, ordered by position. Overlapping spellings ("$100 USD") count once. */
 export function findAmounts(text: string): AmountMatch[] {
-  const found: AmountMatch[] = [];
+  const spans: { value: number; index: number; end: number }[] = [];
   for (const re of PATTERNS) {
     re.lastIndex = 0;
     for (const m of text.matchAll(re)) {
       const value = toValue(m[1] ?? "", m[2]);
-      if (Number.isFinite(value) && value > 0) found.push({ value, index: m.index ?? 0 });
+      if (Number.isFinite(value) && value > 0) {
+        const index = m.index ?? 0;
+        spans.push({ value, index, end: index + m[0].length });
+      }
     }
   }
-  return found.sort((a, b) => a.index - b.index);
+  spans.sort((a, b) => a.index - b.index || b.end - a.end);
+  const found: AmountMatch[] = [];
+  let lastEnd = -1;
+  for (const s of spans) {
+    if (s.index < lastEnd) continue;
+    found.push({ value: s.value, index: s.index });
+    lastEnd = s.end;
+  }
+  return found;
 }
 
 /** Largest amount in `text` (so "$100–$200" gives 200), or null. */

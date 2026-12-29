@@ -83,9 +83,32 @@ describe("parseAmountUsd", () => {
 
 describe("findAmounts", () => {
   it("orders matches by position", () => {
-    const values = findAmounts("first $20 then 100 USD").map((a) => a.value);
-    expect(values[0]).toBe(20);
-    expect(values).toContain(100);
+    const text = "first $20 then 100 USD";
+    expect(findAmounts(text)).toEqual([
+      { value: 20, index: text.indexOf("$20") },
+      { value: 100, index: text.indexOf("100 USD") },
+    ]);
+  });
+
+  it.each(["$100 USD", "USD 100$", "$100 US dollars", "US$100 USD"])(
+    "reports one amount for overlapping spellings: %s",
+    (text) => {
+      expect(findAmounts(text)).toHaveLength(1);
+      expect(findAmounts(text)[0]?.value).toBe(100);
+      expect(parseAmountUsd(text)).toBe(100);
+    },
+  );
+
+  it("keeps separate amounts that merely share a line", () => {
+    const text = "$100 USD and $200 USD";
+    expect(findAmounts(text)).toEqual([
+      { value: 100, index: 0 },
+      { value: 200, index: text.indexOf("$200") },
+    ]);
+  });
+
+  it("ignores amounts that overflow to Infinity", () => {
+    expect(parseAmountUsd(`$${"9".repeat(400)}`)).toBeNull();
   });
 });
 
@@ -102,6 +125,21 @@ describe("parseBodyAmount", () => {
 
   it("returns null without amounts", () => {
     expect(parseBodyAmount("This bounty has no amount yet")).toBeNull();
+  });
+
+  it("only matches amounts within 80 characters of the keyword", () => {
+    const inside = `Costs $20. bounty${".".repeat(80)}$300`;
+    const outside = `Costs $20. bounty${".".repeat(81)}$300`;
+    expect(parseBodyAmount(inside)).toBe(300);
+    expect(parseBodyAmount(outside)).toBe(20);
+  });
+
+  it("does not treat a keyword embedded in a longer word as a keyword", () => {
+    expect(parseBodyAmount("Hosting costs $20 and the unpaid bill is $500")).toBe(20);
+  });
+
+  it("checks keywords case-insensitively and skips zero amounts", () => {
+    expect(parseBodyAmount("Fee $10. REWARD: $0, then $90")).toBe(90);
   });
 });
 
@@ -121,5 +159,10 @@ describe("parseAmountFromFields", () => {
   it("returns null when nothing matches", () => {
     expect(parseAmountFromFields({ title: "Port to ARM", labels: [], body: null })).toBeNull();
     expect(parseAmountFromFields({})).toBeNull();
+  });
+
+  it("falls through empty or null fields", () => {
+    expect(parseAmountFromFields({ title: "", labels: null, body: "Reward: 25 USD" })).toBe(25);
+    expect(parseAmountFromFields({ title: null, labels: ["bounty"], body: " " })).toBeNull();
   });
 });

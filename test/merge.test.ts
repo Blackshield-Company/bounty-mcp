@@ -25,6 +25,12 @@ describe("normalizeUrl", () => {
 
   it("does not throw on garbage", () => {
     expect(normalizeUrl("  Not A URL/?x ")).toBe("not a url");
+    expect(normalizeUrl("  Foo/Bar/?x=1#y  ")).toBe("foo/bar");
+  });
+
+  it("strips repeated trailing slashes and handles bare origins", () => {
+    expect(normalizeUrl("https://github.com/o/r/issues/1///")).toBe("github.com/o/r/issues/1");
+    expect(normalizeUrl("https://github.com/")).toBe("github.com");
   });
 });
 
@@ -59,6 +65,38 @@ describe("dedupeBounties", () => {
   it("sets sources on single items", () => {
     expect(dedupeBounties([b({ source: "opire" })])[0]?.sources).toEqual(["opire"]);
   });
+
+  it("does not mutate input items and preserves first-seen order", () => {
+    const a = b({ url: "https://github.com/o/r/issues/2", labels: ["x"] });
+    const c = b({ url: "https://github.com/o/r/issues/1", labels: ["y"] });
+    const out = dedupeBounties([a, c, b({ url: "https://github.com/o/r/issues/2#c", labels: ["z"] })]);
+    expect(out.map((i) => i.url)).toEqual([a.url, c.url]);
+    expect(out[0]?.labels).toEqual(["x", "z"]);
+    expect("sources" in a).toBe(false);
+    expect(a.labels).toEqual(["x"]);
+  });
+
+  it("keeps raw currency only while the merged amount is unknown", () => {
+    const url = "https://github.com/o/r/issues/9";
+    const ghKnown = b({ url, amount_usd: 100, source: "github" });
+    const ghUnknown = b({ url, amount_usd: null, source: "github" });
+    const opEur = b({ url, amount_usd: null, currency_raw: "500 EUR_CENT", source: "opire" });
+
+    for (const pair of [[ghKnown, opEur], [opEur, ghKnown]]) {
+      const m = dedupeBounties(pair)[0];
+      expect(m?.amount_usd).toBe(100);
+      expect(m?.currency_raw).toBeUndefined();
+    }
+
+    const stillUnknown = dedupeBounties([ghUnknown, opEur])[0];
+    expect(stillUnknown?.amount_usd).toBeNull();
+    expect(stillUnknown?.currency_raw).toBe("500 EUR_CENT");
+
+    const chained = dedupeBounties([ghUnknown, opEur, ghKnown])[0];
+    expect(chained?.amount_usd).toBe(100);
+    expect(chained?.currency_raw).toBeUndefined();
+    expect(chained?.sources).toEqual(["github", "opire"]);
+  });
 });
 
 describe("sortBounties", () => {
@@ -82,6 +120,18 @@ describe("sortBounties", () => {
       "null-baddate",
     ]);
   });
+
+  it("does not mutate the input and keeps ties in original order", () => {
+    const items = [
+      b({ title: "a", created_at: "bad" }),
+      b({ title: "b", created_at: "bad" }),
+      b({ title: "c", created_at: "2026-01-01T00:00:00Z" }),
+    ];
+    const snapshot = [...items];
+    const sorted = sortBounties(items);
+    expect(sorted.map((i) => i.title)).toEqual(["c", "a", "b"]);
+    expect(items).toEqual(snapshot);
+  });
 });
 
 describe("applyMinAmount / mergeBounties", () => {
@@ -95,7 +145,13 @@ describe("applyMinAmount / mergeBounties", () => {
   it("excludes null amounts only when the minimum is positive", () => {
     expect(applyMinAmount(items, 0)).toHaveLength(4);
     expect(applyMinAmount(items, undefined)).toHaveLength(4);
+    expect(applyMinAmount(items, -5)).toHaveLength(4);
+    expect(applyMinAmount(items, Number.NaN)).toHaveLength(4);
     expect(applyMinAmount(items, 50).map((i) => i.amount_usd)).toEqual([100, 50]);
+  });
+
+  it("returns an empty list for a zero limit", () => {
+    expect(mergeBounties([items], { limit: 0 })).toEqual([]);
   });
 
   it("dedupes across lists, sorts, filters and limits", () => {
@@ -116,7 +172,7 @@ describe("dedupe amount preference", () => {
     const op = { ...gh, labels: ["opire"], amount_usd: 100, source: "opire" as const };
     const out = dedupeBounties([gh, op]);
     expect(out).toHaveLength(1);
-    expect(out[0].amount_usd).toBe(100);
-    expect(out[0].labels).toEqual(expect.arrayContaining(["bounty", "opire"]));
+    expect(out[0]?.amount_usd).toBe(100);
+    expect(out[0]?.labels).toEqual(expect.arrayContaining(["bounty", "opire"]));
   });
 });
